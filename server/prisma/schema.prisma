@@ -1,0 +1,89 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+model Employee {
+  id              Int      @id @default(autoincrement())
+  name            String   @unique
+  primaryPosition String   @default("Unspecified")
+  createdAt       DateTime @default(now())
+
+  roles         EmployeeRole[]
+  assignments   ScheduleAssignment[]
+}
+
+model Role {
+  id           Int      @id @default(autoincrement())
+  name         String   @unique
+
+  employees    EmployeeRole[]
+  requirements ShiftRequirement[]
+  assignments  ScheduleAssignment[]   // added (fix)
+}
+
+model Shift {
+  id           Int      @id @default(autoincrement())
+  name         String @unique
+  startTime    String
+  endTime      String
+
+  requirements       ShiftRequirement[]
+  assignments        ScheduleAssignment[]
+}
+
+model EmployeeRole {
+  id          Int @id @default(autoincrement())
+  employeeId  Int
+  roleId      Int
+  priority    Int  @default(1)
+
+  employee Employee @relation(fields: [employeeId], references: [id])
+  role     Role     @relation(fields: [roleId], references: [id])
+
+  @@unique([employeeId, roleId])
+}
+
+model Schedule {
+  id          Int      @id @default(autoincrement())
+  month       Int
+  year        Int
+  status      String
+  createdAt   DateTime @default(now())
+
+  assignments ScheduleAssignment[]
+
+  @@unique([month, year, status])
+}
+
+model ScheduleAssignment {
+  id          Int      @id @default(autoincrement())
+  scheduleId  Int
+  employeeId  Int
+  roleId      Int
+  shiftId     Int
+  date        DateTime
+
+  schedule Schedule @relation(fields: [scheduleId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+  role     Role     @relation(fields: [roleId], references: [id])
+  shift    Shift    @relation(fields: [shiftId], references: [id])
+
+  @@unique([scheduleId, roleId, shiftId, date, employeeId])
+  @@unique([scheduleId, employeeId, date, shiftId])
+}
+
+model ShiftRequirement {
+  id          Int @id @default(autoincrement())
+  roleId      Int
+  shiftId     Int
+  maxAllowed  Int
+
+  role  Role  @relation(fields: [roleId], references: [id])
+  shift Shift @relation(fields: [shiftId], references: [id])
+
+  @@unique([roleId, shiftId], name: "roleId_shiftId")
+}

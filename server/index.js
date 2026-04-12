@@ -1,9 +1,11 @@
 import express from "express";
+import cors from "cors";
 import { prisma } from "./prisma/client.js";
 
 const app = express();
 const VALID_SCHEDULE_STATUSES = new Set(["draft", "published"]);
 
+app.use(cors());
 app.use(express.json());
 
 function createHttpError(status, message) {
@@ -14,6 +16,16 @@ function parsePositiveInt(value) {
   const parsed = Number(value);
 
   if (!Number.isInteger(parsed) || parsed <= 0) {
+    return null;
+  }
+
+  return parsed;
+}
+
+function parseNonNegativeInt(value) {
+  const parsed = Number(value);
+
+  if (!Number.isInteger(parsed) || parsed < 0) {
     return null;
   }
 
@@ -140,6 +152,50 @@ async function enforceShiftRequirement({ scheduleId, roleId, shiftId, date }) {
     maxAllowed: requirement.maxAllowed,
     currentCount,
   };
+}
+
+async function getSlotCapacity({ roleId, shiftId }) {
+  const requirement = await prisma.shiftRequirement.findUnique({
+    where: {
+      roleId_shiftId: {
+        roleId,
+        shiftId,
+      },
+    },
+  });
+
+  return requirement?.maxAllowed ?? 1;
+}
+
+async function getNextAvailableSlotIndex({ scheduleId, roleId, shiftId, date }) {
+  const maxAllowed = await getSlotCapacity({ roleId, shiftId });
+  const assignments = await prisma.scheduleAssignment.findMany({
+    where: {
+      scheduleId,
+      roleId,
+      shiftId,
+      date,
+    },
+    select: {
+      slotIndex: true,
+    },
+    orderBy: {
+      slotIndex: "asc",
+    },
+  });
+
+  const usedSlots = new Set(assignments.map((assignment) => assignment.slotIndex));
+
+  for (let slotIndex = 0; slotIndex < maxAllowed; slotIndex += 1) {
+    if (!usedSlots.has(slotIndex)) {
+      return slotIndex;
+    }
+  }
+
+  throw createHttpError(
+    409,
+    "This role is already at max staffing for that shift and date"
+  );
 }
 
 async function getBestEmployee({ roleName, shiftName, date, scheduleId }) {
@@ -486,6 +542,12 @@ app.post("/assignments/auto", async (req, res) => {
         shiftId: suggestion.shiftId,
         scheduleId,
         date,
+        slotIndex: await getNextAvailableSlotIndex({
+          scheduleId,
+          roleId: suggestion.roleId,
+          shiftId: suggestion.shiftId,
+          date,
+        }),
       },
       include: {
         employee: true,
@@ -516,6 +578,7 @@ app.post("/assignments", async (req, res) => {
     shiftId: rawShiftId,
     date: rawDate,
     scheduleId: rawScheduleId,
+    slotIndex: rawSlotIndex,
   } = req.body;
 
   try {
@@ -524,11 +587,13 @@ app.post("/assignments", async (req, res) => {
     const shiftId = parsePositiveInt(rawShiftId);
     const scheduleId = parsePositiveInt(rawScheduleId);
     const date = parseScheduleDate(rawDate);
+    const slotIndex =
+      rawSlotIndex === undefined ? 0 : parseNonNegativeInt(rawSlotIndex);
 
-    if (!employeeId || !roleId || !shiftId || !scheduleId || !date) {
+    if (!employeeId || !roleId || !shiftId || !scheduleId || !date || slotIndex === null) {
       return res.status(400).json({
         error:
-          "employeeId, roleId, shiftId, scheduleId, and date (YYYY-MM-DD) are required",
+          "employeeId, roleId, shiftId, scheduleId, slotIndex, and date (YYYY-MM-DD) are required",
       });
     }
 
@@ -575,20 +640,55 @@ app.post("/assignments", async (req, res) => {
       return res.status(400).json({ error: "Employee does not have this role" });
     }
 
-    await enforceShiftRequirement({
-      scheduleId,
-      roleId,
-      shiftId,
-      date,
+    const maxAllowed = await getSlotCapacity({ roleId, shiftId });
+
+    if (slotIndex >= maxAllowed) {
+      return res.status(400).json({
+        error: "slotIndex exceeds max staffing for this role and shift",
+      });
+    }
+
+    const existingAssignment = await prisma.scheduleAssignment.findUnique({
+      where: {
+        scheduleId_roleId_shiftId_date_slotIndex: {
+          scheduleId,
+          roleId,
+          shiftId,
+          date,
+          slotIndex,
+        },
+      },
     });
 
-    const assignment = await prisma.scheduleAssignment.create({
-      data: {
+    if (!existingAssignment) {
+      await enforceShiftRequirement({
+        scheduleId,
+        roleId,
+        shiftId,
+        date,
+      });
+    }
+
+    const assignment = await prisma.scheduleAssignment.upsert({
+      where: {
+        scheduleId_roleId_shiftId_date_slotIndex: {
+          scheduleId,
+          roleId,
+          shiftId,
+          date,
+          slotIndex,
+        },
+      },
+      update: {
+        employeeId,
+      },
+      create: {
         employeeId,
         roleId,
         shiftId,
         scheduleId,
         date,
+        slotIndex,
       },
       include: {
         employee: true,
@@ -607,6 +707,41 @@ app.post("/assignments", async (req, res) => {
     }
 
     handleRouteError(res, error, "Failed to create assignment");
+  }
+});
+
+app.delete("/assignments/:id", async (req, res) => {
+  const assignmentId = parsePositiveInt(req.params.id);
+
+  if (!assignmentId) {
+    return res.status(400).json({ error: "Assignment id must be a positive integer" });
+  }
+
+  try {
+    const assignment = await prisma.scheduleAssignment.findUnique({
+      where: { id: assignmentId },
+      include: {
+        schedule: true,
+      },
+    });
+
+    if (!assignment) {
+      return res.status(404).json({ error: "Assignment not found" });
+    }
+
+    if (assignment.schedule.status !== "draft") {
+      return res.status(400).json({
+        error: "Assignments can only be removed from draft schedules",
+      });
+    }
+
+    await prisma.scheduleAssignment.delete({
+      where: { id: assignmentId },
+    });
+
+    res.json({ success: true });
+  } catch (error) {
+    handleRouteError(res, error, "Failed to delete assignment");
   }
 });
 
@@ -649,6 +784,18 @@ app.post("/schedules", async (req, res) => {
     }
 
     handleRouteError(res, error, "Failed to create schedule");
+  }
+});
+
+app.get("/schedules", async (req, res) => {
+  try {
+    const schedules = await prisma.schedule.findMany({
+      orderBy: [{ year: "desc" }, { month: "desc" }, { status: "asc" }],
+    });
+
+    res.json(schedules);
+  } catch (error) {
+    handleRouteError(res, error, "Failed to fetch schedules");
   }
 });
 
@@ -718,6 +865,7 @@ app.post("/schedules/:id/publish", async (req, res) => {
             roleId: assignment.roleId,
             shiftId: assignment.shiftId,
             date: assignment.date,
+            slotIndex: assignment.slotIndex,
           })),
         });
       }
@@ -786,7 +934,7 @@ app.get("/schedules/:id/assignments", async (req, res) => {
         role: true,
         shift: true,
       },
-      orderBy: [{ date: "asc" }, { shiftId: "asc" }, { roleId: "asc" }],
+      orderBy: [{ date: "asc" }, { shiftId: "asc" }, { roleId: "asc" }, { slotIndex: "asc" }],
     });
 
     const grouped = {};
@@ -812,6 +960,7 @@ app.get("/schedules/:id/assignments", async (req, res) => {
         id: assignment.id,
         employeeId: assignment.employeeId,
         employeeName: assignment.employee.name,
+        slotIndex: assignment.slotIndex,
       });
     }
 
